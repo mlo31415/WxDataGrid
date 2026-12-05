@@ -418,6 +418,59 @@ class GridDataSource():
 
 
 ################################################################################
+# The grid's text editor: the stock single-line editor, kept inside the visible part of the grid window.
+# The stock editor is as wide as its cell, so for a wide cell (e.g. a text row merged across every column)
+# its right end lies off-screen: the caret walks out of view and the control never scrolls, since it thinks
+# it has room. Clipped to what's visible, the native control scrolls its own text as the caret moves.
+# Editing opened with F2/double-click puts the caret at the start, so the start of the text is what's seen;
+# editing opened by typing a character still replaces the whole value, as before.
+class ClippedTextEditor(wx.grid.GridCellTextEditor):
+    def __init__(self):
+        super().__init__()
+        self._gridWindow: wx.Window|None=None
+
+    def Create(self, parent, id, evtHandler):
+        super().Create(parent, id, evtHandler)
+        self._gridWindow=parent     # the editor's parent is the grid window: its client area is what's visible
+
+    def SetSize(self, rect):
+        if self._gridWindow is not None:
+            width=self._gridWindow.GetClientSize().width
+            left=max(rect.x, 0)
+            right=min(rect.x+rect.width, width)
+            if right > left:
+                rect=wx.Rect(left, rect.y, right-left, rect.height)
+        super().SetSize(rect)
+
+    def BeginEdit(self, row, col, grid):
+        super().BeginEdit(row, col, grid)
+        self.GetControl().SetInsertionPoint(0)      # caret (and view) at the start; drops the stock select-all
+
+    # Editing was opened by a keystroke: apply that key. (Done here because, for a Python subclass, the stock
+    # StartingKey does not insert the character.) Mirrors wxGridCellTextEditor::StartingKey, except that a
+    # printable key replaces the whole value explicitly, since BeginEdit dropped the select-all.
+    def StartingKey(self, event):
+        tc=self.GetControl()
+        ch=event.GetUnicodeKey()
+        if ch != wx.WXK_NONE:
+            isPrintable=True
+        else:
+            ch=event.GetKeyCode()
+            isPrintable=wx.WXK_SPACE <= ch < wx.WXK_START
+        if ch == wx.WXK_DELETE:
+            tc.Remove(0, 1)
+        elif ch == wx.WXK_BACK:
+            pos=tc.GetLastPosition()
+            tc.Remove(pos-1, pos)
+        elif isPrintable:
+            tc.SetValue(chr(ch))
+            tc.SetInsertionPointEnd()
+
+    def Clone(self):
+        return ClippedTextEditor()
+
+
+################################################################################
 class DataGrid():
 
     def __init__(self, grid: wx.grid.Grid, ColorSingleCellByValue: Callable[[int, int], None]|None=None):
@@ -432,6 +485,9 @@ class DataGrid():
             self._grid.DisableOverlaySelection()
         except Exception:
             pass
+
+        # Edit text in place, clipped to the visible grid so long values scroll within the editor (see ClippedTextEditor).
+        self._grid.SetDefaultEditor(ClippedTextEditor())
 
         self._datasource: GridDataSource=GridDataSource()
         self.clipboard=None         # The grid's clipboard
@@ -1038,58 +1094,23 @@ class DataGrid():
                 event.Veto()
                 return
 
-        # The cell is about to be edited: scroll it into view so the stock single-line editor isn't
-        # positioned partly outside the visible grid window (which would hide the text being edited).
+        # The cell is about to be edited: scroll it into view, and make sure its START is on screen -- for a cell
+        # wider than the window (a merged text row), MakeCellVisible may leave its left part scrolled off. The
+        # editor is clipped to the visible grid (ClippedTextEditor) and scrolls its own text from there.
         self._grid.MakeCellVisible(irow, icol)
-
-        # The inline editor can't scroll back to show the start of a string that's longer than the cell.
-        # For those (rare) long values, skip the inline editor and edit in a simple wrapping popup instead.
-        if self._TextTooWideForCell(irow, icol, self._grid.GetCellValue(irow, icol)):
-            event.Veto()
-            wx.CallAfter(self._PopupEditLongText, irow, icol)
+        self._ScrollCellStartIntoView(irow, icol)
 
 
     # ------------------
-    # Is the cell's displayed text wider than the space the cell actually has? CellToRect accounts for
-    # merged cells (e.g. full-width text rows), so this measures against the real available width.
-    def _TextTooWideForCell(self, irow: int, icol: int, text: str) -> bool:
-        if not text:
-            return False
-        # Measure with the cell's own font: heading/text rows are bold and so render wider than the
-        # grid's default font, and underestimating their width let long headings slip past this check.
-        textWidth=self._grid.GetFullTextExtent(text, self._grid.GetCellFont(irow, icol))[0]
-        # The editor can't show more than what's actually on screen, so the usable width is the smaller
-        # of the cell's own (possibly merged) width and the grid's visible width.
-        effectiveWidth=min(self._grid.CellToRect(irow, icol).GetWidth(), self._grid.GetClientSize().GetWidth())
-        return textWidth > effectiveWidth-8    # -8 leaves room for the cell's internal margin
-
-
-    # ------------------
-    # Edit a too-long cell value in a simple wrapping popup, then commit it through the normal path.
-    def _PopupEditLongText(self, irow: int, icol: int) -> None:
-        cur=self._datasource[irow][icol]
-        cur="" if cur is None else str(cur)
-        with wx.TextEntryDialog(self._grid, "Edit the cell's text:", "Edit long text",
-                                value=cur, style=wx.OK|wx.CANCEL|wx.TE_MULTILINE) as dlg:
-            # Centre the dialog over the cell being edited (so it's clear which cell is in play), then
-            # nudge it so the whole box stays on the display. CellToRect gives logical coords; convert
-            # to device coords and then to screen coords of the cell window.
-            cellRect=self._grid.CellToRect(irow, icol)
-            cellTopLeft=self._grid.GetGridWindow().ClientToScreen(self._grid.CalcScrolledPosition(cellRect.GetTopLeft()))
-            centreX=cellTopLeft.x+cellRect.GetWidth()//2
-            centreY=cellTopLeft.y+cellRect.GetHeight()//2
-            dlgW, dlgH=dlg.GetSize()
-            x=centreX-dlgW//2
-            y=centreY-dlgH//2
-            # Clamp to the display that holds the cell so no part of the dialog falls off-screen.
-            idx=wx.Display.GetFromPoint(wx.Point(centreX, centreY))
-            area=wx.Display(idx if idx != wx.NOT_FOUND else 0).GetClientArea()
-            x=max(area.x, min(x, area.x+area.width-dlgW))
-            y=max(area.y, min(y, area.y+area.height-dlgH))
-            dlg.SetPosition((x, y))
-            if dlg.ShowModal() == wx.ID_OK:
-                newVal=dlg.GetValue().replace("\r", "").replace("\n", " ")
-                self.GridCellChangeProcessing(irow, icol, newVal)
+    # If the cell's left edge is scrolled off the left of the grid window, scroll the grid so it shows.
+    def _ScrollCellStartIntoView(self, irow: int, icol: int) -> None:
+        rect=self._grid.CellToRect(irow, icol)
+        sx, _=self._grid.CalcScrolledPosition(rect.x, rect.y)
+        if sx >= 0:
+            return
+        xunit, _=self._grid.GetScrollPixelsPerUnit()
+        if xunit > 0:
+            self._grid.Scroll(rect.x//xunit, -1)
 
 
     # ------------------
