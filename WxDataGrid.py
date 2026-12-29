@@ -1361,7 +1361,7 @@ class DataGrid():
         for irow in range(top, bottom+1):
             for icol in range (left, right+1):
                 self.Datasource[irow][icol]=""
-        self.RefreshWxGridFromDatasource(StartRow=top, EndRow=bottom+1, StartCol=left, EndCol=right+1)
+        self.RefreshWxGridFromDatasource(StartRow=top, EndRow=bottom, StartCol=left, EndCol=right)       # (Inclusive)
 
 
     #------------------------------------
